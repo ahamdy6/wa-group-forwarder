@@ -176,6 +176,7 @@ async function start() {
       const code = lastDisconnect?.error?.output?.statusCode;
       state.lastError = 'close ' + code + ' ' + (lastDisconnect?.error?.message || '');
       log('closed', code);
+      pairingRequested = false; state.pairingCode = null; state.qr = null;
       if (code === DisconnectReason.loggedOut) {
         log('logged out: wiping session'); for (const k of [...mem.keys()]) { if (k === 'creds' || k.startsWith('k:')) { mem.delete(k); await store.del(k); } }
         creds = initAuthCreds(); state.registered = false; pairingRequested = false;
@@ -196,6 +197,10 @@ http.createServer(async (req, res) => {
   if (u.pathname === '/' || u.pathname === '/health') return send(200, 'ok ' + state.connection);
   if (u.searchParams.get('t') !== ADMIN) return send(404, 'not found');
   if (u.pathname === '/status') return send(200, JSON.stringify({ ...state, qr: !!state.qr, store: store.kind, sock: !!sock?.user, user: sock?.user?.id }, null, 1), 'application/json');
+  if (u.pathname === '/newcode') {
+    if (state.registered) return send(200, 'already linked');
+    try { state.pairingCode = await sock.requestPairingCode(PAIR_PHONE); return send(200, state.pairingCode); } catch (e) { return send(500, 'failed: ' + e.message); }
+  }
   if (u.pathname === '/pair') return send(200, state.pairingCode || (state.registered ? 'already linked' : 'no code yet'));
   if (u.pathname === '/qr.png') { if (!state.qr) return send(404, 'no qr'); const b = await QRCode.toBuffer(state.qr, { width: 600, margin: 2 }); res.writeHead(200, { 'Content-Type': 'image/png' }); return res.end(b); }
   if (u.pathname === '/test') {
