@@ -18,3 +18,15 @@ export function matches(text) {
   if (!n) return false;
   return PATTERNS.some((p) => p.test(n)) || n.includes('مول مصر') || n.includes('mallofegypt') || n.includes('mall of egypt');
 }
+
+export function matchesKeywords(text, keywords) {
+  const n = normalize(text);
+  if (!n) return false;
+  const nn = n.replace(/ /g, '');
+  for (const kw of keywords || []) {
+    const k = normalize(kw);
+    if (!k) continue;
+    if (n.includes(k) || nn.includes(k.replace(/ /g, ''))) return true;
+  }
+  return false;
+}
