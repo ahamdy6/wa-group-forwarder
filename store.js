@@ -6,6 +6,7 @@ import crypto from 'crypto';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function makeStore(env) {
+  if (env.DATABASE_URL) return pgStore(env.DATABASE_URL);
   if (env.APPWRITE_KEY && env.APPWRITE_PROJECT) return appwriteStore(env);
   return fileStore(env.DATA_DIR || './data');
 }
@@ -74,5 +75,29 @@ function appwriteStore(env) {
       });
     },
     del(k) { return enqueue(async () => { await call('DELETE', `${url}/${id(k)}`); }); },
+  };
+}
+
+function pgStore(url) {
+  let pool;
+  const get = async () => {
+    if (pool) return pool;
+    const { default: pg } = await import('pg');
+    pool = new pg.Pool({ connectionString: url, ssl: { rejectUnauthorized: false }, max: 3 });
+    pool.on('error', (e) => console.error('pg pool error', e.message));
+    await pool.query('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+    return pool;
+  };
+  let chain = Promise.resolve();
+  const enqueue = (fn) => (chain = chain.then(fn).catch((e) => console.error('store error', e.message)));
+  return {
+    kind: 'postgres',
+    async loadAll() {
+      const p = await get();
+      const r = await p.query('SELECT k, v FROM kv');
+      return new Map(r.rows.map((x) => [x.k, x.v]));
+    },
+    set(k, v) { return enqueue(async () => { const p = await get(); await p.query('INSERT INTO kv(k,v) VALUES($1,$2) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v', [k, v]); }); },
+    del(k) { return enqueue(async () => { const p = await get(); await p.query('DELETE FROM kv WHERE k=$1', [k]); }); },
   };
 }
