@@ -23,11 +23,29 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 const store = makeStore(env);
 const mem = await store.loadAll();
-const DEFAULTS = { enabled: true, source: SOURCE, target: TARGET, keywords: ['مول مصر', 'Mall of Egypt'], phrases: PHRASES, label: LABEL_SENDER };
+function defaultSchedule() {
+  const both = [{ from: '10:00', to: '22:00', mode: 'both' }];
+  const split = [{ from: '10:00', to: '17:00', mode: 'reply' }, { from: '17:00', to: '22:00', mode: 'both' }];
+  return { 0: split, 1: split, 2: split, 3: split, 4: both, 5: both, 6: split }; // 0=Sunday ... 6=Saturday
+}
+const DEFAULTS = { enabled: true, source: SOURCE, target: TARGET, keywords: ['مول مصر', 'Mall of Egypt'], phrases: PHRASES, label: LABEL_SENDER, schedule: defaultSchedule() };
 let settings = { ...DEFAULTS };
 try { if (mem.get('settings')) settings = { ...DEFAULTS, ...JSON.parse(mem.get('settings')) }; } catch {}
 let events = [];
 try { if (mem.get('events')) events = JSON.parse(mem.get('events')); } catch {}
+const toMin = (hhmm) => { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + (m || 0); };
+// Cairo time, whatever the server timezone is. Returns 'both' | 'reply' | 'off'
+function modeAt(ms) {
+  const p = new Intl.DateTimeFormat('en-US', { timeZone: 'Africa/Cairo', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+  const g = (t) => p.find((x) => x.type === t).value;
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(g('weekday'));
+  const now = Number(g('hour')) * 60 + Number(g('minute'));
+  for (const seg of (settings.schedule?.[day] || [])) {
+    if (!seg.from || !seg.to) continue;
+    if (now >= toMin(seg.from) && now < toMin(seg.to)) return seg.mode === 'reply' ? 'reply' : 'both';
+  }
+  return 'off';
+}
 function addEvent(kind, msg) {
   events.unshift({ t: new Date().toISOString(), kind, msg: String(msg).slice(0, 200) });
   events = events.slice(0, 20);
@@ -124,6 +142,8 @@ async function handle(m) {
   if (!matchesKeywords(text, settings.keywords)) return;
   const ts = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0);
   if (ts && Date.now() / 1000 - ts > MAX_AGE_S) { log('skip old message', id); await markDone(id); return; }
+  const mode = modeAt(ts ? ts * 1000 : Date.now());
+  if (mode === 'off') { log('outside schedule', id); addEvent('خارج الوقت', 'تجاهلت: ' + text.slice(0, 60)); await markDone(id); return; }
 
   await markDone(id); // mark first: never double-handle, even if a send below fails
   state.handled++;
@@ -140,6 +160,7 @@ async function handle(m) {
     lastPhrase = phrase; mem.set('lastphrase', phrase); store.set('lastphrase', phrase);
   } catch (e) { log('reply failed', e.message); state.lastError = 'reply: ' + e.message; addEvent('خطأ', 'reply: ' + e.message); }
 
+  if (mode === 'reply') { addEvent('رد فقط', 'من غير تحويل (حسب الجدول)'); return; }
   try {
     const tgt = await resolveGroup(settings.target);
     if (!tgt) throw new Error(`target group "${TARGET}" not found`);
@@ -214,7 +235,7 @@ const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const cookieOf = (req) => Object.fromEntries((req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter((p) => p[0]));
 const readBody = (req) => new Promise((r) => { let b = ''; req.on('data', (d) => { b += d; if (b.length > 100000) req.destroy(); }); req.on('end', () => r(Object.fromEntries(new URLSearchParams(b)))); });
 const lines = (v) => String(v || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-const CSS = `body{font-family:system-ui,Segoe UI,Tahoma,Arial;margin:0;background:#f3f4f6;color:#111;direction:rtl}main{max-width:640px;margin:0 auto;padding:14px}h1{font-size:20px}.card{background:#fff;border-radius:12px;padding:14px;margin:12px 0;box-shadow:0 1px 3px #0002}label{display:block;font-weight:600;margin:10px 0 4px}input[type=text],input[type=password],textarea{width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #ccd;border-radius:8px}textarea{min-height:110px}button{padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#2563eb;color:#fff;margin-top:12px}button.g{background:#16a34a}button.r{background:#dc2626}.ok{color:#16a34a}.bad{color:#dc2626}.ev{font-size:14px;border-bottom:1px solid #eee;padding:6px 0}.k{display:inline-block;min-width:54px;font-weight:700}.sw{display:flex;align-items:center;gap:10px;font-size:18px}.sw input{width:24px;height:24px}small{color:#666}`;
+const CSS = `body{font-family:system-ui,Segoe UI,Tahoma,Arial;margin:0;background:#f3f4f6;color:#111;direction:rtl}main{max-width:640px;margin:0 auto;padding:14px}h1{font-size:20px}.card{background:#fff;border-radius:12px;padding:14px;margin:12px 0;box-shadow:0 1px 3px #0002}label{display:block;font-weight:600;margin:10px 0 4px}input[type=text],input[type=password],textarea{width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #ccd;border-radius:8px}textarea{min-height:110px}button{padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#2563eb;color:#fff;margin-top:12px}button.g{background:#16a34a}button.r{background:#dc2626}.ok{color:#16a34a}.bad{color:#dc2626}.ev{font-size:14px;border-bottom:1px solid #eee;padding:6px 0}.seg{margin:6px 0;display:flex;gap:6px;align-items:center}.seg input,.seg select{font-size:16px;padding:6px;border:1px solid #ccd;border-radius:8px}.day{border-top:1px solid #eee;padding:8px 0}.k{display:inline-block;min-width:54px;font-weight:700}.sw{display:flex;align-items:center;gap:10px;font-size:18px}.sw input{width:24px;height:24px}small{color:#666}`;
 const page = (body) => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة البوت</title><style>${CSS}</style></head><body><main>${body}</main></body></html>`;
 function statusHtml() {
   const on = state.connection === 'open';
@@ -222,8 +243,28 @@ function statusHtml() {
   const sj = jidByName(settings.source), tj = jidByName(settings.target);
   return `<p>الاتصال: <b class="${on ? 'ok' : 'bad'}">${on ? 'متصل ✔' : esc(state.connection)}</b> ${state.registered ? '' : '<span class="bad">(الرقم مش مربوط)</span>'}</p>
 <p>جروب المصدر: ${sj ? '<span class="ok">لقيته ✔</span>' : '<span class="bad">مش موجود ✘</span>'} | الجروب الهدف: ${tj ? '<span class="ok">لقيته ✔</span>' : '<span class="bad">مش موجود ✘</span>'}</p>
+<p>الوضع دلوقتي (بتوقيت القاهرة): <b>${{ both: 'رد + تحويل', reply: 'رد بس', off: 'متوقف (خارج الأوقات)' }[modeAt(Date.now())]}</b></p>
 <p>عدد الرسائل اللي اتعالجت: ${state.handled}</p>${state.lastError ? `<p><small>آخر خطأ اتصال: ${esc(state.lastError)}</small></p>` : ''}
 <h3>آخر ${events.length} حدث</h3>${ev}`;
+}
+function parseSchedule(b) {
+  const sch = {};
+  for (let d = 0; d < 7; d++) {
+    sch[d] = [];
+    for (let i = 0; i < 3; i++) {
+      const f = b[`d${d}_${i}_from`], t = b[`d${d}_${i}_to`], m = b[`d${d}_${i}_mode`];
+      if (/^\d{2}:\d{2}$/.test(f || '') && /^\d{2}:\d{2}$/.test(t || '') && (m === 'both' || m === 'reply')) sch[d].push({ from: f, to: t, mode: m });
+    }
+  }
+  return sch;
+}
+const DAYS = [[6, 'السبت'], [0, 'الأحد'], [1, 'الاثنين'], [2, 'الثلاثاء'], [3, 'الأربعاء'], [4, 'الخميس'], [5, 'الجمعة']];
+function scheduleHtml() {
+  return DAYS.map(([d, name]) => {
+    const segs = settings.schedule?.[d] || [];
+    const rows = [0, 1, 2].map((i) => { const sg = segs[i] || {}; return `<div class="seg"><input type="time" name="d${d}_${i}_from" value="${esc(sg.from || '')}"> <span>إلى</span> <input type="time" name="d${d}_${i}_to" value="${esc(sg.to || '')}"> <select name="d${d}_${i}_mode"><option value="both" ${sg.mode !== 'reply' ? 'selected' : ''}>رد + تحويل</option><option value="reply" ${sg.mode === 'reply' ? 'selected' : ''}>رد بس</option></select></div>`; }).join('');
+    return `<div class="day"><b>${name}</b>${rows}</div>`;
+  }).join('');
 }
 async function adminRoute(req, res, u) {
   const html = (c, code = 200, extra = {}) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', ...extra }); res.end(c); };
@@ -239,7 +280,7 @@ async function adminRoute(req, res, u) {
   if (u.pathname === '/admin/state') return html(statusHtml());
   if (u.pathname === '/admin/save' && req.method === 'POST') {
     const b = await readBody(req);
-    settings = { enabled: b.enabled === '1', source: (b.source || '').trim() || settings.source, target: (b.target || '').trim() || settings.target, keywords: lines(b.keywords), phrases: lines(b.phrases), label: b.label === '1' };
+    settings = { enabled: b.enabled === '1', source: (b.source || '').trim() || settings.source, target: (b.target || '').trim() || settings.target, keywords: lines(b.keywords), phrases: lines(b.phrases), label: b.label === '1', schedule: parseSchedule(b) };
     if (!settings.keywords.length) settings.keywords = DEFAULTS.keywords;
     if (!settings.phrases.length) settings.phrases = DEFAULTS.phrases;
     const s = JSON.stringify(settings); mem.set('settings', s); await store.set('settings', s);
@@ -270,6 +311,7 @@ async function adminRoute(req, res, u) {
 <label>الكلمات المفتاحية (سطر لكل كلمة)</label><textarea name="keywords">${esc(settings.keywords.join('\n'))}</textarea>
 <small>التشكيل والهمزات والحروف الكبيرة والمسافات مش فارقة.</small>
 <label>جمل الردود (سطر لكل جملة)</label><textarea name="phrases">${esc(settings.phrases.join('\n'))}</textarea>
+<h3>جدول التشغيل (بتوقيت القاهرة)</h3><small>خارج الأوقات المكتوبة: مفيش رد ولا تحويل. سيب الخانات فاضية لو مش عايز فترة.</small>${scheduleHtml()}
 <label class="sw"><input type="checkbox" name="label" value="1" ${settings.label ? 'checked' : ''}> أضف اسم المرسل (سطر بعد التحويل)</label>
 <button class="g">حفظ</button></form>
 <form class="card" method="post" action="/admin/test"><b>اختبار التحويل</b><br><small>يبعت رسالة تجريبية على الجروب الهدف.</small><br><button>ابعت رسالة تجريبية</button></form>
