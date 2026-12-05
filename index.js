@@ -209,6 +209,8 @@ http.createServer(async (req, res) => {
   send(404, 'not found');
 }).listen(PORT, () => log('http on', PORT));
 
+if (env.RENDER_EXTERNAL_URL) setInterval(() => { fetch(env.RENDER_EXTERNAL_URL + '/health').catch(() => {}); }, 8 * 60 * 1000); // keep Render free instance awake
+
 process.on('unhandledRejection', (e) => log('unhandled', e?.message || e));
 process.on('uncaughtException', (e) => log('uncaught', e?.message || e));
 await start();
