@@ -6,7 +6,8 @@ import makeWASocket, {
   makeCacheableSignalKeyStore, proto,
 } from '@whiskeysockets/baileys';
 import { makeStore } from './store.js';
-import { matches } from './match.js';
+import { matchesKeywords } from './match.js';
+import crypto from 'crypto';
 
 const env = process.env;
 const SOURCE = env.SOURCE_GROUP || 'test';
@@ -14,7 +15,7 @@ const TARGET = env.TARGET_GROUP || 'test1';
 const PAIR_PHONE = (env.PAIR_PHONE || '201011625420').replace(/\D/g, '');
 const ADMIN = env.ADMIN_TOKEN || 'change-me';
 const PORT = Number(env.PORT || 3000);
-const LABEL_SENDER = (env.LABEL_SENDER || 'true') === 'true';
+const LABEL_SENDER = (env.LABEL_SENDER || 'false') === 'true';
 const MAX_AGE_S = Number(env.MAX_AGE_S || 900);
 const PHRASES = (env.REPLY_PHRASES ? env.REPLY_PHRASES.split('|') : ['جاري المتابعة', 'تمام، بنتابع', 'تم الاستلام، جاري المتابعة', 'checking']);
 const logger = pino({ level: env.LOG_LEVEL || 'warn' });
@@ -22,6 +23,16 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 const store = makeStore(env);
 const mem = await store.loadAll();
+const DEFAULTS = { enabled: true, source: SOURCE, target: TARGET, keywords: ['مول مصر', 'Mall of Egypt'], phrases: PHRASES, label: LABEL_SENDER };
+let settings = { ...DEFAULTS };
+try { if (mem.get('settings')) settings = { ...DEFAULTS, ...JSON.parse(mem.get('settings')) }; } catch {}
+let events = [];
+try { if (mem.get('events')) events = JSON.parse(mem.get('events')); } catch {}
+function addEvent(kind, msg) {
+  events.unshift({ t: new Date().toISOString(), kind, msg: String(msg).slice(0, 200) });
+  events = events.slice(0, 20);
+  const s = JSON.stringify(events); mem.set('events', s); store.set('events', s);
+}
 log('store', store.kind, 'keys', mem.size);
 
 const ser = (o) => JSON.stringify(o, BufferJSON.replacer);
@@ -100,16 +111,17 @@ async function markDone(id) { processed.add(id); mem.set('done:' + id, '1'); awa
 
 async function handle(m) {
   const jid = m.key.remoteJid;
+  if (!settings.enabled) return;
   if (!jid || !jid.endsWith('@g.us') || !m.message) return;
   const id = m.key.id;
   if (sent.has(id) || processed.has(id)) return;
-  let srcJid = jidByName(SOURCE);
-  if (!srcJid && sock) srcJid = await resolveGroup(SOURCE);
+  let srcJid = jidByName(settings.source);
+  if (!srcJid && sock) srcJid = await resolveGroup(settings.source);
   if (jid !== srcJid) return;
   const c = unwrap(m);
   if (c.protocolMessage || c.reactionMessage) return;
   const text = textOf(m);
-  if (!matches(text)) return;
+  if (!matchesKeywords(text, settings.keywords)) return;
   const ts = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0);
   if (ts && Date.now() / 1000 - ts > MAX_AGE_S) { log('skip old message', id); await markDone(id); return; }
 
@@ -117,27 +129,30 @@ async function handle(m) {
   state.handled++;
   state.lastEvent = { id, at: new Date().toISOString(), text: text.slice(0, 80) };
   log('MATCH', id, JSON.stringify(text.slice(0, 80)));
+  addEvent('استلام', text.slice(0, 80));
 
   try {
-    const pool = PHRASES.filter((p) => p !== lastPhrase);
-    const phrase = rand(pool.length ? pool : PHRASES);
+    const pool = settings.phrases.filter((p) => p !== lastPhrase);
+    const phrase = rand(pool.length ? pool : (settings.phrases.length ? settings.phrases : ['checking']));
     const r = await sock.sendMessage(jid, { text: phrase }, { quoted: m });
     if (r?.key?.id) sent.add(r.key.id);
+    addEvent('رد', phrase);
     lastPhrase = phrase; mem.set('lastphrase', phrase); store.set('lastphrase', phrase);
-  } catch (e) { log('reply failed', e.message); state.lastError = 'reply: ' + e.message; }
+  } catch (e) { log('reply failed', e.message); state.lastError = 'reply: ' + e.message; addEvent('خطأ', 'reply: ' + e.message); }
 
   try {
-    const tgt = await resolveGroup(TARGET);
+    const tgt = await resolveGroup(settings.target);
     if (!tgt) throw new Error(`target group "${TARGET}" not found`);
     const r = await sock.sendMessage(tgt, { forward: m });
     if (r?.key?.id) sent.add(r.key.id);
-    if (LABEL_SENDER) {
+    if (settings.label) {
       const who = m.pushName || (m.key.participant || '').split('@')[0] || 'unknown';
-      const r2 = await sock.sendMessage(tgt, { text: `⬆️ من: ${who}${m.key.fromMe ? ' (أنت)' : ''} — جروب ${SOURCE}` });
+      const r2 = await sock.sendMessage(tgt, { text: `⬆️ من: ${who}${m.key.fromMe ? ' (أنت)' : ''} — جروب ${settings.source}` });
       if (r2?.key?.id) sent.add(r2.key.id);
     }
     log('forwarded', id);
-  } catch (e) { log('forward failed', e.message); state.lastError = 'forward: ' + e.message; }
+    addEvent('تحويل', `إلى ${settings.target}`);
+  } catch (e) { log('forward failed', e.message); state.lastError = 'forward: ' + e.message; addEvent('خطأ', 'forward: ' + e.message); }
 }
 
 async function start() {
@@ -191,10 +206,83 @@ async function start() {
   });
 }
 
+
+// ---------- admin panel (Arabic, RTL, mobile) ----------
+const pw = () => mem.get('adminpw') || env.ADMIN_PASSWORD || ADMIN;
+const sid = () => crypto.createHash('sha256').update('wabot|' + pw()).digest('hex');
+const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const cookieOf = (req) => Object.fromEntries((req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter((p) => p[0]));
+const readBody = (req) => new Promise((r) => { let b = ''; req.on('data', (d) => { b += d; if (b.length > 100000) req.destroy(); }); req.on('end', () => r(Object.fromEntries(new URLSearchParams(b)))); });
+const lines = (v) => String(v || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+const CSS = `body{font-family:system-ui,Segoe UI,Tahoma,Arial;margin:0;background:#f3f4f6;color:#111;direction:rtl}main{max-width:640px;margin:0 auto;padding:14px}h1{font-size:20px}.card{background:#fff;border-radius:12px;padding:14px;margin:12px 0;box-shadow:0 1px 3px #0002}label{display:block;font-weight:600;margin:10px 0 4px}input[type=text],input[type=password],textarea{width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #ccd;border-radius:8px}textarea{min-height:110px}button{padding:12px 18px;font-size:16px;border:0;border-radius:8px;background:#2563eb;color:#fff;margin-top:12px}button.g{background:#16a34a}button.r{background:#dc2626}.ok{color:#16a34a}.bad{color:#dc2626}.ev{font-size:14px;border-bottom:1px solid #eee;padding:6px 0}.k{display:inline-block;min-width:54px;font-weight:700}.sw{display:flex;align-items:center;gap:10px;font-size:18px}.sw input{width:24px;height:24px}small{color:#666}`;
+const page = (body) => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>لوحة البوت</title><style>${CSS}</style></head><body><main>${body}</main></body></html>`;
+function statusHtml() {
+  const on = state.connection === 'open';
+  const ev = events.length ? events.map((e) => `<div class="ev"><span class="k">${esc(e.kind)}</span> ${esc(e.msg)}<br><small>${esc(new Date(e.t).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' }))}</small></div>`).join('') : '<small>مفيش أحداث لسه</small>';
+  const sj = jidByName(settings.source), tj = jidByName(settings.target);
+  return `<p>الاتصال: <b class="${on ? 'ok' : 'bad'}">${on ? 'متصل ✔' : esc(state.connection)}</b> ${state.registered ? '' : '<span class="bad">(الرقم مش مربوط)</span>'}</p>
+<p>جروب المصدر: ${sj ? '<span class="ok">لقيته ✔</span>' : '<span class="bad">مش موجود ✘</span>'} | الجروب الهدف: ${tj ? '<span class="ok">لقيته ✔</span>' : '<span class="bad">مش موجود ✘</span>'}</p>
+<p>عدد الرسائل اللي اتعالجت: ${state.handled}</p>${state.lastError ? `<p><small>آخر خطأ اتصال: ${esc(state.lastError)}</small></p>` : ''}
+<h3>آخر ${events.length} حدث</h3>${ev}`;
+}
+async function adminRoute(req, res, u) {
+  const html = (c, code = 200, extra = {}) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', ...extra }); res.end(c); };
+  const redirect = (to, extra = {}) => { res.writeHead(303, { Location: to, ...extra }); res.end(); };
+  const loginForm = (msg = '') => html(page(`<h1>لوحة تحكم البوت</h1><div class="card"><form method="post" action="/admin/login"><label>الباسورد</label><input type="password" name="pw" autofocus>${msg ? `<p class="bad">${esc(msg)}</p>` : ''}<button>دخول</button></form></div>`));
+  if (u.pathname === '/admin/login' && req.method === 'POST') {
+    const b = await readBody(req);
+    if (b.pw === pw()) return redirect('/admin', { 'Set-Cookie': `sid=${sid()}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000` });
+    return loginForm('الباسورد غلط');
+  }
+  if (cookieOf(req).sid !== sid()) return loginForm();
+  if (u.pathname === '/admin/logout') return redirect('/admin', { 'Set-Cookie': 'sid=; Path=/; Max-Age=0' });
+  if (u.pathname === '/admin/state') return html(statusHtml());
+  if (u.pathname === '/admin/save' && req.method === 'POST') {
+    const b = await readBody(req);
+    settings = { enabled: b.enabled === '1', source: (b.source || '').trim() || settings.source, target: (b.target || '').trim() || settings.target, keywords: lines(b.keywords), phrases: lines(b.phrases), label: b.label === '1' };
+    if (!settings.keywords.length) settings.keywords = DEFAULTS.keywords;
+    if (!settings.phrases.length) settings.phrases = DEFAULTS.phrases;
+    const s = JSON.stringify(settings); mem.set('settings', s); await store.set('settings', s);
+    addEvent('إعدادات', 'اتحفظت');
+    return redirect('/admin?saved=1');
+  }
+  if (u.pathname === '/admin/password' && req.method === 'POST') {
+    const b = await readBody(req);
+    if (!b.new || b.new.length < 6) return redirect('/admin?pwerr=1');
+    mem.set('adminpw', b.new); await store.set('adminpw', b.new);
+    return redirect('/admin', { 'Set-Cookie': `sid=${sid()}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000` });
+  }
+  if (u.pathname === '/admin/test' && req.method === 'POST') {
+    let msg;
+    try { if (!sock?.user) throw new Error('البوت مش متصل'); const t = await resolveGroup(settings.target); if (!t) throw new Error(`الجروب "${settings.target}" مش موجود`); const r = await sock.sendMessage(t, { text: 'رسالة تجريبية من البوت ✅' }); if (r?.key?.id) sent.add(r.key.id); addEvent('اختبار', `اتبعتت إلى ${settings.target}`); msg = 'test=ok'; }
+    catch (e) { addEvent('خطأ', 'اختبار: ' + e.message); msg = 'test=' + encodeURIComponent(e.message); }
+    return redirect('/admin?' + msg);
+  }
+  const saved = u.searchParams.get('saved') ? '<p class="ok">✔ اتحفظت</p>' : '';
+  const test = u.searchParams.get('test');
+  const testMsg = test ? (test === 'ok' ? '<p class="ok">✔ الرسالة التجريبية اتبعتت</p>' : `<p class="bad">✘ ${esc(test)}</p>`) : '';
+  return html(page(`<h1>لوحة تحكم البوت</h1>
+<div class="card" id="st">${statusHtml()}</div>${testMsg}
+<form class="card" method="post" action="/admin/save">${saved}
+<label class="sw"><input type="checkbox" name="enabled" value="1" ${settings.enabled ? 'checked' : ''}> البوت شغال</label>
+<label>اسم جروب المصدر</label><input type="text" name="source" value="${esc(settings.source)}">
+<label>اسم الجروب الهدف</label><input type="text" name="target" value="${esc(settings.target)}">
+<label>الكلمات المفتاحية (سطر لكل كلمة)</label><textarea name="keywords">${esc(settings.keywords.join('\n'))}</textarea>
+<small>التشكيل والهمزات والحروف الكبيرة والمسافات مش فارقة.</small>
+<label>جمل الردود (سطر لكل جملة)</label><textarea name="phrases">${esc(settings.phrases.join('\n'))}</textarea>
+<label class="sw"><input type="checkbox" name="label" value="1" ${settings.label ? 'checked' : ''}> أضف اسم المرسل (سطر بعد التحويل)</label>
+<button class="g">حفظ</button></form>
+<form class="card" method="post" action="/admin/test"><b>اختبار التحويل</b><br><small>يبعت رسالة تجريبية على الجروب الهدف.</small><br><button>ابعت رسالة تجريبية</button></form>
+<form class="card" method="post" action="/admin/password"><b>تغيير الباسورد</b>${u.searchParams.get('pwerr') ? '<p class="bad">6 حروف على الأقل</p>' : ''}<input type="text" name="new" placeholder="باسورد جديد"><button class="r">تغيير</button></form>
+<p><a href="/admin/logout">خروج</a></p>
+<script>setInterval(async()=>{try{const r=await fetch('/admin/state');if(r.ok)document.getElementById('st').innerHTML=await r.text()}catch(e){}},5000)</script>`));
+}
+
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   const send = (code, body, type = 'text/plain; charset=utf-8') => { res.writeHead(code, { 'Content-Type': type }); res.end(body); };
   if (u.pathname === '/' || u.pathname === '/health') return send(200, 'ok ' + state.connection);
+  if (u.pathname.startsWith('/admin')) return adminRoute(req, res, u);
   if (u.searchParams.get('t') !== ADMIN) return send(404, 'not found');
   if (u.pathname === '/status') return send(200, JSON.stringify({ ...state, qr: !!state.qr, store: store.kind, sock: !!sock?.user, user: sock?.user?.id }, null, 1), 'application/json');
   if (u.pathname === '/newcode') {
@@ -204,7 +292,7 @@ http.createServer(async (req, res) => {
   if (u.pathname === '/pair') return send(200, state.pairingCode || (state.registered ? 'already linked' : 'no code yet'));
   if (u.pathname === '/qr.png') { if (!state.qr) return send(404, 'no qr'); const b = await QRCode.toBuffer(state.qr, { width: 600, margin: 2 }); res.writeHead(200, { 'Content-Type': 'image/png' }); return res.end(b); }
   if (u.pathname === '/test') {
-    try { const t = await resolveGroup(TARGET); if (!t) return send(404, 'target not found'); await sock.sendMessage(t, { text: 'bot test ✅' }); return send(200, 'sent'); } catch (e) { return send(500, e.message); }
+    try { const t = await resolveGroup(settings.target); if (!t) return send(404, 'target not found'); await sock.sendMessage(t, { text: 'bot test ✅' }); return send(200, 'sent'); } catch (e) { return send(500, e.message); }
   }
   send(404, 'not found');
 }).listen(PORT, () => log('http on', PORT));
